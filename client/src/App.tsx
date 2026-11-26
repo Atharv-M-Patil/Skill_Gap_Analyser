@@ -1,4 +1,4 @@
-import { Switch, Route } from "wouter";
+import { Switch, Route, Redirect, useParams } from "wouter";
 import { queryClient } from "./lib/queryClient";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { Toaster } from "@/components/ui/toaster";
@@ -13,6 +13,12 @@ import JobsPage from "@/pages/jobs";
 import StudentPage from "@/pages/student";
 import JobDetailPage from "@/pages/job-detail";
 import ResumePage from "@/pages/resume";
+import LearningRoadmapPage from "@/pages/learning-roadmap";
+
+function LegacyReadinessRedirect() {
+  const { jobId } = useParams<{ jobId: string }>();
+  return <Redirect to={`/jobs/${jobId}/analyze`} />;
+}
 
 function Router() {
   return (
@@ -26,6 +32,10 @@ function Router() {
       <Route path="/jobs/:jobId" component={() => <JobDetailPage />} />
       <Route path="/student" component={StudentPage} />
       <Route path="/resume" component={ResumePage} />
+      <Route path="/career-readiness/:jobId" component={LegacyReadinessRedirect} />
+      <Route path="/career-readiness"><Redirect to="/jobs" /></Route>
+      <Route path="/learning-roadmap/:jobId" component={LearningRoadmapPage} />
+      <Route path="/learning-roadmap" component={LearningRoadmapPage} />
       {/* Fallback to 404 */}
       <Route component={NotFound} />
     </Switch>

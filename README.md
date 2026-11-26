@@ -104,13 +104,13 @@ flowchart TB
         Session["Passport + express-session"]
         Analysis["Resume-to-job analysis engine"]
         Storage["IStorage interface"]
-        Memory["MemStorage"]
+        FileData["FileStorage"]
     end
 
     subgraph Domain["Domain data"]
         Jobs["Data/job_postings_dataset.json"]
         Schema["Drizzle / PostgreSQL schema definitions"]
-        UserData["Users, resumes, profiles, reports"]
+        UserData["Users, resumes, profiles, reports, roadmaps"]
     end
 
     UI --> Query
@@ -122,8 +122,8 @@ flowchart TB
     Routes --> Analysis
     Routes --> Storage
     Analysis --> Storage
-    Memory --> UserData
-    Memory --> Jobs
+    FileData --> UserData
+    FileData --> Jobs
     Schema -. planned persistent adapter .-> Storage
 ```
 
@@ -138,7 +138,7 @@ flowchart TB
 | Authentication | Local credentials, sessions, protected routes | Passport Local, `express-session` |
 | Analysis | Skill extraction, normalization, evidence classification, scoring | `server/routes.ts` |
 | Storage boundary | Application-facing persistence contract | `IStorage` in `server/storage.ts` |
-| Development persistence | Fast local execution without a database | `MemStorage` |
+| Runtime persistence | Local disk storage without requiring a database | `FileStorage` (`server/storage.ts`) |
 | Database model | PostgreSQL-ready table definitions | Drizzle ORM in `shared/schema.ts` |
 
 ### Request and analysis data flow
@@ -168,29 +168,30 @@ sequenceDiagram
 
 ### Database and storage status
 
-The project has a **PostgreSQL database design**, but the running application currently
-uses **in-memory storage**:
+The project has PostgreSQL schema definitions, but the current runtime uses persistent
+local files because `DATABASE_URL` is not configured:
 
 | Area | Currently used | How it works |
 |---|---|---|
-| Application runtime | `MemStorage` (`server/storage.ts`) | Users, resumes, student profiles, and analysis reports are stored in JavaScript `Map` objects while the server is running. |
+| Application runtime | `FileStorage` (`server/storage.ts`) | Users, resumes, student profiles, analysis reports, roadmap progress, notes, activity dates, and evidence submissions are written atomically to `.resumehub-data/storage.json`. |
 | Job data | `Data/job_postings_dataset.json` | The 150 job postings are read from this JSON file when the server starts and loaded into memory. |
 | Database schema | PostgreSQL through Drizzle ORM | `shared/schema.ts` defines PostgreSQL tables, relationships, JSONB fields, timestamps, and cascading deletes. |
-| Database connection | `DATABASE_URL` | Used by Drizzle Kit for database commands such as `npm run db:push`; the current runtime storage adapter does not connect to PostgreSQL. |
-| Sessions | In-memory session store | Login sessions also reset when the server restarts. |
+| Database connection | Not configured in this environment | `DATABASE_URL` is needed to use Drizzle Kit commands; the application currently uses the file adapter instead. |
+| Sessions | `FileSessionStore` (`server/file-session-store.ts`) | Login sessions are stored under `.resumehub-data/sessions` and survive a local server restart. |
 
 #### Current request flow
 
 1. The React client sends an API request to the Express server.
 2. The route calls the `IStorage` interface in `server/storage.ts`.
-3. The current `MemStorage` implementation reads or updates in-memory maps.
+3. `FileStorage` reads or updates the in-memory working maps and atomically saves mutations to a local JSON file.
 4. Analysis combines the selected job, the student's resume, and profile data.
-5. The generated report is returned to the client and stored in memory for analysis history.
+5. The generated report is returned to the client and saved for analysis history.
 
-Because PostgreSQL is not yet wired to the runtime storage adapter, registered users,
-resumes, profiles, and reports are lost after a restart or redeploy. To make this data
-persistent, a PostgreSQL-backed implementation of `IStorage` must be added and used by
-the server.
+The local file data directory defaults to `.resumehub-data/`, is excluded from Git, and
+uses restrictive file permissions. Set `RESUMEHUB_DATA_DIR` to use another stable local
+directory. Back up this directory to preserve local accounts and uploaded resume data.
+On hosts with ephemeral filesystems, configure a persistent volume or a database-backed
+storage adapter; local files alone do not survive a redeploy or instance replacement.
 
 ---
 
@@ -220,7 +221,7 @@ The analysis engine combines three inputs:
 
 ### Skill extraction and normalization
 
-The backend reads skill statements from the job description and normalizes common aliases before comparison.
+The backend reads skill statements from the job description and normalizes common aliases before comparison. Matching uses token boundaries, so `Java` does not match `JavaScript` and `SQL` does not match `NoSQL`.
 
 Examples:
 
@@ -245,7 +246,7 @@ Examples:
 | Metric | Meaning |
 |---|---|
 | ATS score | Combined estimate of resume keyword alignment and demonstrated skill fit |
-| Keyword coverage | Percentage of selected job keywords found in the extracted resume text |
+| Keyword coverage | Percentage of required and preferred skills found in the saved resume or structured profile |
 | Skill match score | Weighted match across required and preferred skills |
 | Profile completion | Percentage of profile sections containing information |
 
@@ -257,6 +258,8 @@ Current skill weighting:
 
 The report is an advisory signal, not a hiring decision or a guarantee of eligibility.
 
+The standalone ATS Screener uses a curated list of recognized terms and the same alias-aware, token-boundary matching rules. Its estimate weights job-skill matches at 55%, section completeness at 15%, action verbs and quantified impact at 10% each, and role alignment and education at 5% each. It does not count generic job-description word density and is not a prediction from a specific employer's ATS.
+
 ---
 
 ## 5. Feature modules
@@ -265,14 +268,31 @@ The report is an advisory signal, not a hiring decision or a guarantee of eligib
 
 | Module | What it does |
 |---|---|
-| Home | Explains the platform and shows platform-level opportunity statistics |
+| Home | Explains the platform, shows live opportunity statistics, and gives signed-in students account-specific next steps |
 | Resume Builder | Creates a structured resume with live preview and PDF export |
 | Resume Vault | Uploads, extracts, stores, replaces, and deletes owned resumes |
-| ATS Screener | Checks a resume against pasted or uploaded job-description content |
+| ATS Screener | Checks a saved, uploaded, or pasted resume against pasted job-description content |
 | Opportunity Library | Searches and browses the 150 job postings |
 | Job Details | Shows one exact job posting and its requirements |
 | Personalized Analysis | Produces the resume-to-job report |
 | Student Dashboard | Shows profile completion, recent analyses, and readiness signals |
+| Career Readiness Simulator | Embedded in each personalized job analysis; compares current readiness with hypothetical skill improvements without altering the profile or resume |
+| Learning Roadmap | Generates job-specific phases, modules, skill lessons, checklists, notes, and self-reported evidence |
+
+### Home and navigation
+
+- The home page reads opportunity counts from the platform statistics API and, when signed in, uses the student's analytics to show relevant next steps.
+- The navigation adapts to screen size, with a compact desktop menu and an expandable mobile menu.
+- Resume Builder, ATS Screener, and Learning Roadmap are grouped under **Tools**; account actions remain available from the navigation.
+
+#### Readiness and roadmap behavior
+
+- Readiness is an advisory score: 70% existing skill-match score plus 30% ATS score.
+- Skill match retains the analysis weighting of 80% required skills and 20% preferred skills; resume-only skill evidence counts as partial credit.
+- Simulation applies hypothetical Beginner (50%), Intermediate (75%), or Advanced (100%) skill proficiency, with bounded project and assessment evidence adjustments. These values never update the student's profile or resume.
+- Roadmap progress is completed lessons divided by total lessons. Completing every checklist item completes a lesson; a student can also explicitly mark a lesson complete or undo it.
+- Lesson notes, progress, submitted evidence, and learning activity are account-scoped in runtime storage. Submitted evidence is labeled **Evidence submitted**, not verified.
+- A streak reflects dates with recorded checklist or lesson activity. The roadmap is generated from selected job requirements; learning resources are direct references where available, with clearly labeled topic searches otherwise.
 
 ### Authentication and account boundaries
 
@@ -315,7 +335,11 @@ The dataset is loaded into the storage layer and exposed through the jobs API. E
 | `/screener` | ATS screening workspace | Public / account-aware |
 | `/jobs` | Opportunity Library | Public |
 | `/jobs/:jobId` | Exact job details | Public |
-| `/jobs/:jobId/analyze` | Personalized analysis | Authenticated |
+| `/jobs/:jobId/analyze` | Personalized analysis and embedded readiness simulator | Authenticated |
+| `/career-readiness` | Legacy route; redirects to the Opportunity Library | Public |
+| `/career-readiness/:jobId` | Legacy route; redirects to that job's analysis | Public |
+| `/learning-roadmap` | Select a target job for learning plan | Authenticated |
+| `/learning-roadmap/:jobId` | Job-specific lessons, progress, notes, and evidence | Authenticated |
 
 ---
 
@@ -341,6 +365,11 @@ The dataset is loaded into the storage layer and exposed through the jobs API. E
 | `GET` | `/api/jobs` | List and search job postings |
 | `GET` | `/api/jobs/:jobId` | Read one exact posting |
 | `GET` | `/api/jobs/:jobId/analyze` | Generate and save a personalized report |
+| `GET` | `/api/jobs/:jobId/readiness` | Calculate current readiness and job skill completion |
+| `POST` | `/api/jobs/:jobId/readiness/simulate` | Calculate hypothetical projected readiness without profile changes |
+| `GET` | `/api/jobs/:jobId/roadmap` | Read or generate the authenticated student's roadmap and progress |
+| `PATCH` | `/api/jobs/:jobId/roadmap/lessons/:lessonId` | Update a lesson checklist, completion, or notes |
+| `POST` | `/api/jobs/:jobId/roadmap/evidence` | Submit self-reported skill evidence |
 | `GET` | `/api/platform/stats` | Read platform-level job statistics |
 
 ### Student data
@@ -388,7 +417,8 @@ The dataset is loaded into the storage layer and exposed through the jobs API. E
 │   ├── index.ts                        # Express/Vite server entry point
 │   ├── routes.ts                       # API routes and analysis engine
 │   ├── static.ts                       # Production static-file serving
-│   ├── storage.ts                      # IStorage and MemStorage
+│   ├── storage.ts                      # IStorage and FileStorage
+│   ├── file-session-store.ts           # Persistent local session store
 │   └── vite.ts                         # Development Vite integration
 ├── shared/
 │   └── schema.ts                       # Drizzle/PostgreSQL domain schema
@@ -408,12 +438,12 @@ The dataset is loaded into the storage layer and exposed through the jobs API. E
 | UI | Tailwind CSS v4, Radix UI, Framer Motion, Lucide |
 | Client data | TanStack React Query |
 | Server | Node.js, Express 5, TypeScript |
-| Authentication | Passport Local, `express-session`, Memorystore |
+| Authentication | Passport Local, `express-session`, file-backed sessions |
 | Resume parsing | `pdfjs-dist`, `mammoth` |
 | Resume export | `html2canvas`, `jspdf` |
 | Validation | Zod, Drizzle Zod |
 | Data model | Drizzle ORM, PostgreSQL schema definitions |
-| Local runtime storage | In-memory `MemStorage` |
+| Local runtime storage | File-backed `FileStorage` |
 | Build | Vite, esbuild, tsx |
 
 ---
@@ -437,10 +467,10 @@ Create a `.env` file when needed:
 
 ```env
 SESSION_SECRET=replace-with-a-long-random-value
-DATABASE_URL=
+RESUMEHUB_DATA_DIR=.resumehub-data
 ```
 
-`SESSION_SECRET` is recommended for deployment. Development has a fallback so the project can run locally without additional configuration.
+`SESSION_SECRET` is recommended for deployment. Development has a fallback so the project can run locally without additional configuration. The default local data directory persists accounts, resumes, and learning progress across server restarts; it is ignored by Git.
 
 ### Start development mode
 
@@ -508,7 +538,7 @@ Render automatically supplies the `PORT` variable. The server listens on that po
 
 ### Important deployment limitation
 
-The current application uses in-memory `MemStorage` at runtime. On Render, data can be lost when the service restarts, redeploys, or is moved to another instance. This affects:
+The application uses local file-backed storage by default. Local development data survives server restarts, but on Render's ephemeral filesystem data can be lost when the service restarts, redeploys, or is moved to another instance. This affects:
 
 - registered users,
 - sessions,
@@ -516,26 +546,26 @@ The current application uses in-memory `MemStorage` at runtime. On Render, data 
 - student profiles, and
 - saved analysis reports.
 
-The 150-job dataset is safe because it is loaded from the repository at startup. For a production deployment with persistent student accounts and reports, connect the existing Drizzle schema to a managed PostgreSQL database and use a PostgreSQL-backed storage implementation.
+The 150-job dataset is safe because it is loaded from the repository at startup. For persistent deployed accounts and resumes, attach a persistent disk and set `RESUMEHUB_DATA_DIR` to its mount path, or connect the existing Drizzle schema to a managed PostgreSQL database and use a PostgreSQL-backed storage implementation.
 
 ### Render deployment troubleshooting
 
 - **Build fails:** confirm the service is using Node 20 or newer and that `package-lock.json` is committed.
 - **Service fails to start:** check the Render logs for the `npm run start` command and confirm the build produced `dist/index.cjs`.
 - **Health check fails:** open `/api/health`; the endpoint should return a successful JSON response without authentication.
-- **Users are logged out after a restart:** this is expected while sessions use the in-memory session store.
-- **Resume data disappears:** this is expected while application data uses `MemStorage`.
+- **Users are logged out after a restart:** check that the data directory remains present and `SESSION_SECRET` has not changed.
+- **Resume data disappears:** check that `RESUMEHUB_DATA_DIR` points to a durable directory and that the server process can write to it.
 
 ---
 
 ## 13. Persistence and deployment status
 
-The project currently uses `MemStorage` at runtime. This is intentional for easy local demonstration:
+The project currently uses local file-backed storage at runtime:
 
 - the application starts without a provisioned database,
 - the job dataset is loaded from the repository,
-- users, resumes, profiles, and reports are stored in memory, and
-- user-created data resets when the server restarts.
+- users, resumes, profiles, reports, roadmap lesson progress, notes, activity dates, evidence, and login sessions are stored under `.resumehub-data/`, and
+- local user data survives application restarts when the data directory is retained.
 
 The repository also contains Drizzle/PostgreSQL definitions for:
 
@@ -546,7 +576,7 @@ The repository also contains Drizzle/PostgreSQL definitions for:
 - student profiles, and
 - analysis reports.
 
-Before production deployment, the storage interface should be connected to persistent PostgreSQL repositories and migrations should be managed safely. Running `db:push` alone does not migrate the current `MemStorage` behavior.
+For multi-instance production deployments, connect the storage interface to persistent PostgreSQL repositories and manage migrations safely. Running `db:push` alone does not migrate the current file storage.
 
 ---
 
@@ -582,13 +612,13 @@ The production build may report a warning about large client chunks; this does n
 
 The current foundation is ready for the next product phase:
 
-- replace `MemStorage` with persistent PostgreSQL repositories,
+- add a PostgreSQL-backed storage adapter for multi-instance production deployments,
 - add safe database migrations and seed handling,
 - complete placement officer dashboards,
 - add JSON upload, validation, duplicate detection, preview, and import history,
 - add full section-by-section student profile editing,
 - store persistent extracted-skill evidence,
-- track learning-resource progress and completion,
+- connect roadmaps and readiness state to persistent PostgreSQL storage,
 - version analysis reports against resume versions,
 - add automated end-to-end tests for authentication and Student A/Student B isolation,
 - add production deployment configuration, and

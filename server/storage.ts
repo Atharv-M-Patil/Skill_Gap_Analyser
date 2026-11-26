@@ -1,7 +1,8 @@
 import { type User, type InsertUser, type Resume, type InsertResume, type JobPosting, type StudentProfile, type AnalysisReport } from "@shared/schema";
 import { randomUUID } from "crypto";
-import { readFileSync } from "fs";
-import { resolve } from "path";
+import { existsSync, readFileSync } from "fs";
+import { mkdir, rename, unlink, writeFile } from "fs/promises";
+import { dirname, resolve } from "path";
 
 export type StudentProfileData = {
   personal?: { fullName?: string; phone?: string; studentId?: string };
@@ -24,6 +25,58 @@ export type AnalysisReportData = {
   eligibility: { degree: string; branch: string; experience: string };
   suggestions: string[];
   learningRecommendations: Array<{ skill: string; resource: string; url: string; project: string }>;
+};
+
+export type RoadmapLesson = {
+  id: string;
+  title: string;
+  description: string;
+  difficulty: "Beginner" | "Intermediate" | "Advanced";
+  durationMinutes: number;
+  skill: string;
+  objective: string;
+  checklist: Array<{ id: string; title: string; completed: boolean }>;
+  completed: boolean;
+  notes: string;
+  resources: Array<{ platform: string; title: string; type: string; url: string }>;
+  practiceTask: string;
+};
+
+export type RoadmapModule = {
+  id: string;
+  title: string;
+  skill: string;
+  lessons: RoadmapLesson[];
+};
+
+export type RoadmapPhase = {
+  id: string;
+  title: string;
+  description: string;
+  modules: RoadmapModule[];
+};
+
+export type SkillEvidence = {
+  id: string;
+  skill: string;
+  type: "github" | "project" | "assessment" | "task";
+  url?: string;
+  score?: number;
+  description: string;
+  state: "Evidence submitted";
+  createdAt: Date;
+};
+
+export type LearningRoadmap = {
+  id: string;
+  userId: string;
+  jobId: string;
+  roleTitle: string;
+  phases: RoadmapPhase[];
+  skillStates: Record<string, "Missing" | "Learning" | "Practiced" | "Evidence submitted">;
+  evidence: SkillEvidence[];
+  activityDates: string[];
+  updatedAt: Date;
 };
 
 function loadJobDataset(): JobPosting[] {
@@ -75,14 +128,88 @@ export interface IStorage {
   saveAnalysisReport(userId: string, jobId: string, resumeId: string, report: AnalysisReportData): Promise<AnalysisReport>;
   getAnalysisReport(userId: string, id: string): Promise<AnalysisReport | undefined>;
   getAnalysisHistory(userId: string): Promise<AnalysisReport[]>;
+  getLearningRoadmap(userId: string, jobId: string): Promise<LearningRoadmap | undefined>;
+  saveLearningRoadmap(roadmap: LearningRoadmap): Promise<LearningRoadmap>;
+  updateRoadmapLesson(userId: string, jobId: string, lessonId: string, patch: { checklist?: Array<{ id: string; title: string; completed: boolean }>; completed?: boolean; notes?: string }): Promise<LearningRoadmap | undefined>;
+  submitSkillEvidence(userId: string, jobId: string, evidence: Omit<SkillEvidence, "id" | "createdAt" | "state">): Promise<LearningRoadmap | undefined>;
 }
 
-export class MemStorage implements IStorage {
+type PersistedStorage = {
+  users: User[];
+  resumes: Resume[];
+  profiles: StudentProfile[];
+  reports: AnalysisReport[];
+  roadmaps: LearningRoadmap[];
+};
+
+export class FileStorage implements IStorage {
   private users = new Map<string, User>();
   private resumes = new Map<string, Resume>();
   private jobs = new Map<string, JobPosting>(loadJobDataset().map((job) => [job.jobId, job]));
   private profiles = new Map<string, StudentProfile>();
   private reports = new Map<string, AnalysisReport>();
+  private roadmaps = new Map<string, LearningRoadmap>();
+  private readonly filePath: string;
+  private persistQueue: Promise<void> = Promise.resolve();
+
+  constructor() {
+    const dataDirectory = resolve(process.env.RESUMEHUB_DATA_DIR || resolve(process.cwd(), ".resumehub-data"));
+    this.filePath = resolve(dataDirectory, "storage.json");
+    this.load();
+  }
+
+  private load() {
+    if (!existsSync(this.filePath)) return;
+    const data = JSON.parse(readFileSync(this.filePath, "utf8")) as Partial<PersistedStorage>;
+    this.users = new Map((data.users || []).map((user) => [user.id, user]));
+    this.resumes = new Map((data.resumes || []).map((resume) => [resume.id, {
+      ...resume,
+      createdAt: new Date(resume.createdAt),
+      updatedAt: new Date(resume.updatedAt),
+    }]));
+    this.profiles = new Map((data.profiles || []).map((profile) => [profile.userId, {
+      ...profile,
+      updatedAt: new Date(profile.updatedAt),
+    }]));
+    this.reports = new Map((data.reports || []).map((report) => [report.id, {
+      ...report,
+      createdAt: new Date(report.createdAt),
+    }]));
+    this.roadmaps = new Map((data.roadmaps || []).map((roadmap) => [this.roadmapKey(roadmap.userId, roadmap.jobId), {
+      ...roadmap,
+      updatedAt: new Date(roadmap.updatedAt),
+      activityDates: roadmap.activityDates || [],
+      evidence: (roadmap.evidence || []).map((item) => ({ ...item, createdAt: new Date(item.createdAt) })),
+    }]));
+  }
+
+  private roadmapKey(userId: string, jobId: string) {
+    return `${userId}:${jobId}`;
+  }
+
+  private persist() {
+    const persistSnapshot = async () => {
+      const snapshot: PersistedStorage = {
+        users: Array.from(this.users.values()),
+        resumes: Array.from(this.resumes.values()),
+        profiles: Array.from(this.profiles.values()),
+        reports: Array.from(this.reports.values()),
+        roadmaps: Array.from(this.roadmaps.values()),
+      };
+      await mkdir(dirname(this.filePath), { recursive: true, mode: 0o700 });
+      const temporaryPath = `${this.filePath}.${randomUUID()}.tmp`;
+      await writeFile(temporaryPath, JSON.stringify(snapshot), { encoding: "utf8", mode: 0o600 });
+      try {
+        await rename(temporaryPath, this.filePath);
+      } catch (error) {
+        await unlink(temporaryPath);
+        throw error;
+      }
+    };
+    const pending = this.persistQueue.catch(() => undefined).then(persistSnapshot);
+    this.persistQueue = pending;
+    return pending;
+  }
 
   async getUser(id: string) { return this.users.get(id); }
   async getUserByUsername(username: string) {
@@ -92,6 +219,7 @@ export class MemStorage implements IStorage {
     const id = randomUUID();
     const user: User = { ...insertUser, id };
     this.users.set(id, user);
+    await this.persist();
     return user;
   }
 
@@ -104,6 +232,7 @@ export class MemStorage implements IStorage {
     const now = new Date();
     const resume: Resume = { id, userId: insert.userId, name: insert.name ?? "Untitled Resume", data: insert.data, createdAt: now, updatedAt: now };
     this.resumes.set(id, resume);
+    await this.persist();
     return resume;
   }
   async updateResume(id: string, userId: string, patch: { name?: string; data?: any }) {
@@ -111,12 +240,14 @@ export class MemStorage implements IStorage {
     if (!existing || existing.userId !== userId) return undefined;
     const updated: Resume = { ...existing, ...patch, updatedAt: new Date() };
     this.resumes.set(id, updated);
+    await this.persist();
     return updated;
   }
   async deleteResume(id: string, userId: string) {
     const existing = this.resumes.get(id);
     if (!existing || existing.userId !== userId) return false;
     this.resumes.delete(id);
+    await this.persist();
     return true;
   }
 
@@ -135,6 +266,7 @@ export class MemStorage implements IStorage {
       updatedAt: new Date(),
     };
     this.profiles.set(userId, profile);
+    await this.persist();
     return profile;
   }
 
@@ -144,6 +276,7 @@ export class MemStorage implements IStorage {
   async saveAnalysisReport(userId: string, jobId: string, resumeId: string, report: AnalysisReportData) {
     const saved: AnalysisReport = { id: randomUUID(), userId, jobId, resumeId, report, createdAt: new Date() };
     this.reports.set(saved.id, saved);
+    await this.persist();
     return saved;
   }
   async getAnalysisReport(userId: string, id: string) {
@@ -153,6 +286,50 @@ export class MemStorage implements IStorage {
   async getAnalysisHistory(userId: string) {
     return Array.from(this.reports.values()).filter((report) => report.userId === userId).sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
   }
+  async getLearningRoadmap(userId: string, jobId: string) {
+    return this.roadmaps.get(this.roadmapKey(userId, jobId));
+  }
+  async saveLearningRoadmap(roadmap: LearningRoadmap) {
+    roadmap.updatedAt = new Date();
+    this.roadmaps.set(this.roadmapKey(roadmap.userId, roadmap.jobId), roadmap);
+    await this.persist();
+    return roadmap;
+  }
+  async updateRoadmapLesson(userId: string, jobId: string, lessonId: string, patch: { checklist?: Array<{ id: string; title: string; completed: boolean }>; completed?: boolean; notes?: string }) {
+    const roadmap = this.roadmaps.get(this.roadmapKey(userId, jobId));
+    if (!roadmap) return undefined;
+    for (const phase of roadmap.phases) {
+      for (const module of phase.modules) {
+        const lesson = module.lessons.find((item) => item.id === lessonId);
+        if (!lesson) continue;
+        if (patch.checklist) lesson.checklist = patch.checklist;
+        if (typeof patch.completed === "boolean") lesson.completed = patch.completed;
+        else if (patch.checklist) lesson.completed = patch.checklist.length > 0 && patch.checklist.every((item) => item.completed);
+        if (typeof patch.notes === "string") lesson.notes = patch.notes;
+        roadmap.updatedAt = new Date();
+        const hasActivity = lesson.completed || (patch.checklist?.some((item) => item.completed) ?? false);
+        if (hasActivity) {
+          const today = new Date().toISOString().slice(0, 10);
+          roadmap.activityDates = Array.from(new Set([...roadmap.activityDates, today]));
+        }
+        this.roadmaps.set(this.roadmapKey(userId, jobId), roadmap);
+        await this.persist();
+        return roadmap;
+      }
+    }
+    return undefined;
+  }
+  async submitSkillEvidence(userId: string, jobId: string, evidence: Omit<SkillEvidence, "id" | "createdAt" | "state">) {
+    const roadmap = this.roadmaps.get(this.roadmapKey(userId, jobId));
+    if (!roadmap) return undefined;
+    const item: SkillEvidence = { ...evidence, id: randomUUID(), state: "Evidence submitted", createdAt: new Date() };
+    roadmap.evidence.push(item);
+    roadmap.skillStates[evidence.skill] = "Evidence submitted";
+    roadmap.updatedAt = new Date();
+    this.roadmaps.set(this.roadmapKey(userId, jobId), roadmap);
+    await this.persist();
+    return roadmap;
+  }
 }
 
-export const storage = new MemStorage();
+export const storage = new FileStorage();
